@@ -1,0 +1,362 @@
+# ============================================================
+#  BOT DE VENDAS — LOJA DISCORD (CÓDIGO COMPLETO)
+# ============================================================
+# Dependências (o script tenta instalar automaticamente se faltar):
+#   pip install discord.py qrcode[pil] python-dotenv
+# ============================================================
+
+import sys
+import subprocess
+
+# ---------- Auto-instalador de dependências ----------
+def _ensure(pkg, import_name=None):
+    import_name = import_name or pkg
+    try:
+        __import__(import_name)
+    except ImportError:
+        print(f"Instalando {pkg}...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
+
+_ensure("discord.py", "discord")
+_ensure("qrcode[pil]", "qrcode")
+_ensure("python-dotenv", "dotenv")
+
+# ---------- Imports ----------
+import os
+import json
+import io
+import asyncio
+import discord
+from discord import app_commands
+from discord.ext import commands
+import qrcode
+
+# ============================================================
+#  CONFIGURAÇÃO — EDITE AQUI SE PRECISAR
+# ============================================================
+TOKEN = "MTU4Njk1MTg0ODA2ODEyNDcyNQ.GcGsRY.EpmIVimZ_ziDZhrX0cqm-wy-_TbrpqF12Om-Hc"
+GUILD_ID = 1586790545026588695
+VENDEDOR_ROLE_ID = 1586803333090246798
+TICKETS_CATEGORY_ID = 1587078283370172416
+
+# ============================================================
+#  BOT
+# ============================================================
+intents = discord.Intents.default()
+intents.message_content = True
+intents.guilds = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+ITENS_FILE = "itens.json"
+CONFIG_FILE = "config.json"
+
+
+# ---------- Persistência ----------
+def load_json(path, default):
+    if not os.path.exists(path):
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+itens = load_json(ITENS_FILE, [])
+config = load_json(CONFIG_FILE, {"pix": None})
+carrinhos = {}
+
+
+def is_vendedor(member: discord.Member) -> bool:
+    return member.get_role(VENDEDOR_ROLE_ID) is not None
+
+
+# ---------- Views ----------
+class CatalogoSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(
+                label=i["nome"],
+                description=f"R$ {i['preco']:.2f} - {i.get('descricao', '')[:50]}"
+            )
+            for i in itens
+        ]
+        super().__init__(placeholder="Escolha um item para adicionar ao carrinho", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        idx = next((k for k, i in enumerate(itens) if i["nome"] == self.values[0]), None)
+        if idx is None:
+            return await interaction.response.send_message("Item não encontrado.", ephemeral=True)
+        carrinhos.setdefault(interaction.user.id, []).append(idx)
+        await interaction.response.send_message(
+            f"✅ **{itens[idx]['nome']}** adicionado ao carrinho. Use o botão **Finalizar Compra**.",
+            ephemeral=True
+        )
+
+
+class FinalizarButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Finalizar Compra", style=discord.ButtonStyle.success, emoji="🛒")
+
+    async def callback(self, interaction: discord.Interaction):
+        cart = carrinhos.get(interaction.user.id, [])
+        if not cart:
+            return await interaction.response.send_message("Seu carrinho está vazio.", ephemeral=True)
+
+        guild = interaction.guild
+        categoria = guild.get_channel(TICKETS_CATEGORY_ID)
+        if categoria is None:
+            return await interaction.response.send_message("Categoria de tickets não configurada.", ephemeral=True)
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+            guild.get_role(VENDEDOR_ROLE_ID): discord.PermissionOverwrite(view_channel=True, send_messages=True),
+        }
+
+        canal = await guild.create_text_channel(
+            name=f"ticket-{interaction.user.name}"[:95],
+            category=categoria,
+            overwrites=overwrites
+        )
+
+        itens_comprados = [itens[i] for i in cart]
+        itens_txt = "\n".join(f"- {i['nome']} — R$ {i['preco']:.2f}" for i in itens_comprados)
+        total = sum(i["preco"] for i in itens_comprados)
+
+        await canal.send(
+            f"🎫 Ticket de **{interaction.user.mention}**\n\n"
+            f"**Itens:**\n{itens_txt}\n\n"
+            f"**Total:** R$ {total:.2f}\n\n"
+            f"Escolha a forma de pagamento abaixo:",
+            view=PagamentoView(interaction.user, total, itens_comprados)
+        )
+
+        carrinhos.pop(interaction.user.id, None)
+        await interaction.response.send_message(f"Ticket criado: {canal.mention}", ephemeral=True)
+
+
+class CatalogoView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(CatalogoSelect())
+        self.add_item(FinalizarButton())
+
+
+class PagamentoSelect(discord.ui.Select):
+    def __init__(self, comprador, total, itens_comprados):
+        self.comprador = comprador
+        self.total = total
+        self.itens_comprados = itens_comprados
+        super().__init__(
+            placeholder="Escolha a forma de pagamento",
+            options=[discord.SelectOption(label="Pix", value="pix", emoji="💠")]
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.comprador.id:
+            return await interaction.response.send_message("Apenas o comprador pode escolher.", ephemeral=True)
+
+        if not config.get("pix"):
+            return await interaction.response.send_message(
+                "⚠️ O vendedor ainda não registrou a chave Pix. Use `/setpix`.", ephemeral=True
+            )
+
+        pix = config["pix"]
+        qr_img = qrcode.make(pix)
+        buf = io.BytesIO()
+        qr_img.save(buf, format="PNG")
+        buf.seek(0)
+
+        await interaction.response.send_message(
+            f"💠 **Pagamento via Pix — R$ {self.total:.2f}**\n\n"
+            f"Use o botão **PIX (COPIA E COLA)** abaixo ou escaneie o QR:",
+            file=discord.File(buf, filename="pix.png"),
+            view=PixView(pix)
+        )
+
+        await interaction.channel.send(
+            f"<@&{VENDEDOR_ROLE_ID}> **DESEJA APROVAR?**",
+            view=AprovarView(self.comprador, self.total, interaction.channel, self.itens_comprados)
+        )
+
+
+class PagamentoView(discord.ui.View):
+    def __init__(self, comprador, total, itens_comprados):
+        super().__init__(timeout=None)
+        self.add_item(PagamentoSelect(comprador, total, itens_comprados))
+
+
+class PixView(discord.ui.View):
+    def __init__(self, pix):
+        super().__init__(timeout=None)
+        self.pix = pix
+
+    @discord.ui.button(label="PIX (COPIA E COLA)", style=discord.ButtonStyle.primary, emoji="📋")
+    async def copiar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(f"```{self.pix}```", ephemeral=True)
+
+
+class AprovarView(discord.ui.View):
+    def __init__(self, comprador, total, canal, itens_comprados):
+        super().__init__(timeout=None)
+        self.comprador = comprador
+        self.total = total
+        self.canal = canal
+        self.itens_comprados = itens_comprados
+
+    async def _checa_vendedor(self, interaction):
+        if not is_vendedor(interaction.user):
+            await interaction.response.send_message("Só vendedores podem aprovar/negar.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Aprovar", style=discord.ButtonStyle.success, emoji="✅")
+    async def aprovar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._checa_vendedor(interaction):
+            return
+
+        await interaction.response.send_message(f"✅ Aprovado por {interaction.user.mention}!")
+        await self.canal.send(f"🎉 <@{self.comprador.id}> seu pagamento foi **aprovado**!")
+
+        entrega_txt = "\n".join(
+            f"**{i['nome']}**\n{i.get('entrega', 'Entrega não configurada.')}"
+            for i in self.itens_comprados
+        )
+
+        entregue_na_dm = False
+        try:
+            dm = await self.comprador.create_dm()
+            await dm.send(
+                f"✅ Seu pagamento foi aprovado!\n\n"
+                f"**Itens entregues:**\n{entrega_txt}\n\n"
+                f"Obrigado pela compra!"
+            )
+            entregue_na_dm = True
+        except discord.Forbidden:
+            pass
+
+        if not entregue_na_dm:
+            await self.canal.send(
+                f"⚠️ Não consegui enviar DM para <@{self.comprador.id}> (DM fechada).\n"
+                f"**Entrega feita aqui no ticket:**\n{entrega_txt}\n\n"
+                f"📸 **Recomendado tirar print do produto agora**, pois o canal pode ser fechado depois."
+            )
+
+        self.stop()
+
+    @discord.ui.button(label="Negar", style=discord.ButtonStyle.danger, emoji="❌")
+    async def negar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._checa_vendedor(interaction):
+            return
+        await interaction.response.send_message(f"❌ Negado por {interaction.user.mention}.")
+        await self.canal.send(f"⚠️ <@{self.comprador.id}> seu pagamento foi **negado**.")
+        self.stop()
+
+
+class ConfirmarFecharView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=60)
+
+    @discord.ui.button(label="Confirmar fechamento", style=discord.ButtonStyle.danger, emoji="🔒")
+    async def confirmar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_vendedor(interaction.user):
+            return await interaction.response.send_message("Só vendedores podem fechar o ticket.", ephemeral=True)
+        await interaction.response.send_message("🔒 Fechando ticket em 5 segundos...", ephemeral=True)
+        await asyncio.sleep(5)
+        try:
+            await interaction.channel.delete()
+        except discord.Forbidden:
+            await interaction.followup.send("Não tenho permissão para deletar este canal.", ephemeral=True)
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Fechamento cancelado.", view=None)
+
+
+# ---------- Comandos Slash ----------
+@bot.tree.command(name="cgl", description="Posta o catálogo de itens no canal")
+@app_commands.default_permissions(manage_guild=True)
+async def cgl(interaction: discord.Interaction):
+    if not itens:
+        return await interaction.response.send_message("Nenhum item cadastrado. Use `/additem`.", ephemeral=True)
+
+    embed = discord.Embed(title="🛍️ Catálogo", color=0x8a2be2)
+    for i in itens:
+        embed.add_field(
+            name=f"{i['nome']} — R$ {i['preco']:.2f}",
+            value=i.get("descricao", "Sem descrição"),
+            inline=False
+        )
+    await interaction.response.send_message(embed=embed, view=CatalogoView())
+
+
+@bot.tree.command(name="additem", description="Adiciona um item ao catálogo")
+@app_commands.describe(
+    nome="Nome do item",
+    preco="Preço em reais",
+    descricao="Descrição curta",
+    entrega="Conteúdo entregue no PV após aprovação"
+)
+@app_commands.default_permissions(manage_guild=True)
+async def additem(interaction: discord.Interaction, nome: str, preco: float, descricao: str = "", entrega: str = ""):
+    if not is_vendedor(interaction.user):
+        return await interaction.response.send_message("Só vendedores podem adicionar itens.", ephemeral=True)
+    itens.append({"nome": nome, "preco": preco, "descricao": descricao, "entrega": entrega})
+    save_json(ITENS_FILE, itens)
+    await interaction.response.send_message(f"✅ Item **{nome}** adicionado.", ephemeral=True)
+
+
+@bot.tree.command(name="removeritem", description="Remove um item do catálogo")
+@app_commands.describe(nome="Nome do item")
+@app_commands.default_permissions(manage_guild=True)
+async def removeritem(interaction: discord.Interaction, nome: str):
+    global itens
+    if not is_vendedor(interaction.user):
+        return await interaction.response.send_message("Só vendedores podem remover itens.", ephemeral=True)
+    antes = len(itens)
+    itens = [i for i in itens if i["nome"].lower() != nome.lower()]
+    save_json(ITENS_FILE, itens)
+    if len(itens) == antes:
+        return await interaction.response.send_message("Item não encontrado.", ephemeral=True)
+    await interaction.response.send_message(f"🗑️ Item **{nome}** removido.", ephemeral=True)
+
+
+@bot.tree.command(name="setpix", description="Registra a chave Pix do vendedor")
+@app_commands.describe(chave="Sua chave Pix")
+async def setpix(interaction: discord.Interaction, chave: str):
+    if not is_vendedor(interaction.user):
+        return await interaction.response.send_message("Só vendedores podem configurar o Pix.", ephemeral=True)
+    config["pix"] = chave
+    save_json(CONFIG_FILE, config)
+    await interaction.response.send_message("✅ Chave Pix registrada.", ephemeral=True)
+
+
+@bot.tree.command(name="fecharticket", description="Fecha o ticket atual")
+async def fecharticket(interaction: discord.Interaction):
+    if not interaction.channel.name.startswith("ticket-"):
+        return await interaction.response.send_message("Este comando só funciona dentro de um ticket.", ephemeral=True)
+    if not is_vendedor(interaction.user):
+        return await interaction.response.send_message("Só vendedores podem fechar o ticket.", ephemeral=True)
+
+    await interaction.response.send_message(
+        "Tem certeza que deseja fechar este ticket? O canal será deletado.",
+        view=ConfirmarFecharView(),
+        ephemeral=True
+    )
+
+
+# ---------- Startup ----------
+@bot.event
+async def on_ready():
+    print(f"Logado como {bot.user}")
+    guild = discord.Object(id=GUILD_ID)
+    bot.tree.copy_global_to(guild=guild)
+    await bot.tree.sync(guild=guild)
+    print("Comandos sincronizados.")
+
+
+bot.run(TOKEN)
